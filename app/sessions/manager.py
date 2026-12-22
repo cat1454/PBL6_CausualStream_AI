@@ -97,9 +97,9 @@ class InferenceSessionManager:
 
     async def _select_model(self, model_id: str) -> None:
         from app.inference.providers import (
+            CausalEdgeInferenceProvider,
             RealInferenceProvider,
             Scratch110kInferenceProvider,
-            CausalEdgeInferenceProvider,
         )
 
         specs = model_catalog(self.settings)

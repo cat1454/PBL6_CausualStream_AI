@@ -1,266 +1,290 @@
-"""Frame-push adapter for the pinned causal-edge live pipeline.
+"""Frame-push adapter for the upgraded Direction A live pipeline (`causal_edge_live`).
 
-Upstream's demo owns VideoCapture and one global session. This adapter keeps its
-models shared while each CausalStream session owns an independent tracker and
-causal history. It never reads a video path or exposes the upstream demo API.
+Upgrades in-place (Option 3B):
+  - D-FINE-M (Apache-2.0, optional SAHI 2x2) + CausalByteTracker (0 AGPL)
+  - CLIP ViT-L/14 (MIT) + ViTPose+ Small (Apache-2.0) + Scene Memory 4A/4D
+  - R1 v3 Scene4D + R2 + R3 + R4 v2 + C2 (0% hallucination)
+  - Winning C1-Person captioner (scratch A_gru/B_transformer or DistilGPT-2 v5)
+  - 15-second causal rule-based `scene_summary` (replacing legacy C1-ActivityNet drift)
+
+One shared `LivePerPersonPipeline` serves all active sessions; every session owns an
+independent `LiveStreamState` so tracks, scene memory, and summaries never leak.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
-from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-VENDOR_ROOT = Path(__file__).resolve().parents[2] / "vendor" / "causal_edge_live_caption"
-REQUIRED_FILES = (
-    "output/pt_n1_part_a/N1_PART_A_REPORT.json",
-    "output/pt_n1_part_a/r1a_app_temporal_causal.pt",
-    "output/pt_n1_part_a/r1a_traj_only_ema.pt",
-    "output/pt_n2/r2_late_gated_det.pt",
-    "output/pt_n2/r3_causal_temporal_det.pt",
-    "output/pt_n3/r4_causal_trained.pt",
-    "output/pt_stage3/c2_event_captioner.pt",
-    "output/pt_c1/main_s22/best.pt",
-    "output/pt_c1/main_s22/pure_bpe_vocab.json",
-    "output/pt_e8/train_vocab.json",
-    "output/pt_n4/c1_person_gpt2/best.pt",
-)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VENDOR_ROOT = REPO_ROOT / "vendor" / "causal_edge_live_caption"
+ASSET_MANIFEST = REPO_ROOT / "MODEL_ASSETS.json"
+
+# Explicit relative paths under VENDOR_ROOT (updated together with MODEL_ASSETS.json).
+DEFAULT_C1_REL = "output/pt_c1_refined/A_gru_s42_lr0.5_f1_T2.pt"
+R1_V3_REL = "output/pt_scene_memory_full/r1_v3_scene4d_dev_winner.pt"
+R2_REL = "output/pt_n2/r2_late_gated_det.pt"
+R3_REL = "output/pt_n2/r3_causal_temporal_det.pt"
+R4_V2_REL = "output/pt_r4_v2/r4_v2_causal_trained.pt"
+C2_REL = "output/pt_stage3/c2_event_captioner.pt"
+REPORT_JSON_REL = "output/pt_n1_part_a/N1_PART_A_REPORT.json"
+
+
+def _load_required_files() -> tuple[str, ...]:
+    """Read required causal_edge_live paths relative to VENDOR_ROOT from MODEL_ASSETS.json."""
+    if ASSET_MANIFEST.is_file():
+        try:
+            assets = json.loads(ASSET_MANIFEST.read_text(encoding="utf-8"))["assets"]["causal_edge_live"]
+            prefix = "vendor/causal_edge_live_caption/"
+            rels = [
+                rel.removeprefix(prefix)
+                for field_name, rel in assets.items()
+                if field_name.endswith("_path")
+            ]
+            if rels:
+                return tuple(rels)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return (R1_V3_REL, R2_REL, R3_REL, R4_V2_REL, C2_REL, DEFAULT_C1_REL, REPORT_JSON_REL)
+
+
+REQUIRED_FILES: tuple[str, ...] = _load_required_files()
 
 
 def assets_available() -> bool:
-    return all((VENDOR_ROOT / name).is_file() for name in REQUIRED_FILES)
+    return all((VENDOR_ROOT / name).is_file() for name in _load_required_files())
+
+
+def _verify_asset_hashes() -> None:
+    if not ASSET_MANIFEST.is_file():
+        return
+    assets = json.loads(ASSET_MANIFEST.read_text(encoding="utf-8"))["assets"]["causal_edge_live"]
+    for field_name, rel_path in assets.items():
+        if not field_name.endswith("_path"):
+            continue
+        expected = assets.get(field_name.replace("_path", "_sha256"))
+        if not expected:
+            continue
+        full_path = REPO_ROOT / rel_path
+        digest = hashlib.sha256()
+        with full_path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        if digest.hexdigest().lower() != str(expected).lower():
+            raise ValueError(f"Causal-edge asset failed SHA-256: {rel_path}")
 
 
 @dataclass
 class EdgeStream:
-    tracker: Any
-    histories: dict[int, Any] = field(default_factory=dict)
-    context_histories: dict[int, list[Any]] = field(default_factory=dict)
-    object_histories: dict[int, Counter[str]] = field(default_factory=dict)
-    person_caption_cache: dict[int, tuple[str, str]] = field(default_factory=dict)
-    emitted_person_captions: dict[int, str] = field(default_factory=dict)
-    full_features: list[Any] = field(default_factory=list)
-    full_times: list[float] = field(default_factory=list)
+    state: Any
     last_clip_ms: int = -1
-    last_scene_ms: int = -1
+    last_window_start_sec: float | None = None
     last_timestamp_ms: int = -1
     last_frame_index: int = -1
+    emitted_person_captions: dict[int, str] = field(default_factory=dict)
     scene_caption: str = ""
-    people_details: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
 class CausalEdgeLiveRuntime:
-    def __init__(self, device: str, max_active_tracks: int = 4) -> None:
+    def __init__(
+        self,
+        device: str,
+        max_active_tracks: int = 4,
+        *,
+        use_sahi: bool = False,
+        c1_ckpt: str | None = None,
+        c1_beams: int | None = None,
+        c1_no_repeat: int = 3,
+        summary_window_sec: float = 15.0,
+        pipeline: Any | None = None,
+    ) -> None:
         self.device = device
-        self.max_active_tracks = max_active_tracks
-        self.engine: Any = None
+        self.max_active_tracks = max(1, int(max_active_tracks))
+        self.use_sahi = bool(use_sahi)
+        self.c1_ckpt_override = c1_ckpt
+        self.c1_beams = c1_beams
+        self.c1_no_repeat = max(0, int(c1_no_repeat))
+        self.summary_window_sec = max(5.0, float(summary_window_sec))
+        self.pipe: Any = pipeline
         self.streams: dict[str, EdgeStream] = {}
 
+    def _resolve_c1_path(self) -> Path:
+        if self.c1_ckpt_override:
+            p = Path(self.c1_ckpt_override)
+            return p if p.is_absolute() else (VENDOR_ROOT / p)
+        if ASSET_MANIFEST.is_file():
+            try:
+                assets = json.loads(ASSET_MANIFEST.read_text(encoding="utf-8"))["assets"]["causal_edge_live"]
+                c1_rel = assets.get("c1_person_path")
+                if c1_rel:
+                    return REPO_ROOT / c1_rel
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return VENDOR_ROOT / DEFAULT_C1_REL
+
     def load(self) -> None:
+        if self.pipe is not None:
+            return
         if not assets_available():
             raise FileNotFoundError("Causal-edge live checkpoints or metadata are missing")
+        _verify_asset_hashes()
         if str(VENDOR_ROOT) not in sys.path:
             sys.path.insert(0, str(VENDOR_ROOT))
-        from scripts.download_weights import WEIGHTS
-        from scripts.run_pt_live_demo import LiveDemoEngine
+        from online_lvc_pt.live_pipeline import LivePerPersonPipeline
 
-        for item in WEIGHTS:
-            if item["preset"] != "live":
-                continue
-            path = VENDOR_ROOT / str(item["rel_path"])
-            digest = hashlib.sha256()
-            with path.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1 << 20), b""):
-                    digest.update(chunk)
-            if digest.hexdigest() != item["sha256"]:
-                raise ValueError(f"Causal-edge checkpoint failed SHA-256: {path.name}")
-        self.engine = LiveDemoEngine(device=self.device)
-        self.engine.pipe.max_active_tracks = self.max_active_tracks
+        c1_path = self._resolve_c1_path()
+        self.pipe = LivePerPersonPipeline(
+            part_a_dir=VENDOR_ROOT / "output/pt_n1_part_a",
+            n2_dir=VENDOR_ROOT / "output/pt_n2",
+            n3_dir=VENDOR_ROOT / "output/pt_n3",
+            stage3_dir=VENDOR_ROOT / "output/pt_stage3",
+            device=self.device,
+            max_active_tracks=self.max_active_tracks,
+            use_sahi=self.use_sahi,
+            r1_v2_ckpt=VENDOR_ROOT / R1_V3_REL,
+            r4_ckpt=VENDOR_ROOT / R4_V2_REL,
+            c1_person_ckpt=c1_path,
+            c1_person_beams=self.c1_beams,
+            c1_no_repeat_ngram=self.c1_no_repeat,
+            use_scene_memory=True,
+            verify_provenance=True,
+        )
 
     def initialize_session(self, session_id: str) -> None:
-        from online_lvc_pt.infra.tracker_causal import CausalByteTracker
-
-        self.streams[session_id] = EdgeStream(tracker=CausalByteTracker())
+        if self.pipe is None:
+            raise RuntimeError("Causal-edge pipeline is not loaded")
+        self.streams[session_id] = EdgeStream(state=self.pipe.create_stream_state())
 
     def release_session(self, session_id: str) -> None:
         self.streams.pop(session_id, None)
 
     def close(self) -> None:
         self.streams.clear()
-        if self.engine is not None:
-            self.engine.stop()
-        self.engine = None
+        self.pipe = None
 
     def process_frame(self, session_id: str, frame: bytes, frame_index: int, timestamp_ms: int) -> dict[str, Any]:
         import cv2
         import numpy as np
-        import torch
-        from online_lvc_pt.infra.clip_encoder import preprocess_frames
-        from online_lvc_pt.infra.tracker_causal import zone_from_box
-        from online_lvc_pt.live_pipeline import _preprocess_crop_gpu, _TrackHistory
-        from online_lvc_pt.meva_crops import DEFAULT_PAD_RATIO, square_padded_box
-        from online_lvc_pt.r2_interaction import R2_INTERACTION_CLASSES
-        from online_lvc_pt.r3_attributes import (
-            R3_CARRY_ATTRS,
-            extract_upper_clothing_color_from_crop,
-        )
-        from scripts.extract_pt_n4_person_tubes import CTX_PAD_RATIO, nearby_coco_objects
 
-        if self.engine is None or session_id not in self.streams:
+        if self.pipe is None or session_id not in self.streams:
             raise RuntimeError("Causal-edge session is not ready")
-        state = self.streams[session_id]
-        if frame_index <= state.last_frame_index or timestamp_ms <= state.last_timestamp_ms:
+        stream = self.streams[session_id]
+        if frame_index <= stream.last_frame_index or timestamp_ms <= stream.last_timestamp_ms:
             raise ValueError("Frames must have increasing indices and timestamps")
         start = perf_counter()
         bgr = cv2.imdecode(np.frombuffer(frame, np.uint8), cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError("Invalid JPEG frame")
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        height, width = rgb.shape[:2]
         now_sec = timestamp_ms / 1000.0
-        pipe = self.engine.pipe
-        det_out = pipe.detector.detect_persons_and_objects(
-            rgb[None], person_threshold=0.25, object_threshold=0.30, batch_size=1
-        )[0]
-        active = state.tracker.update(det_out["person_boxes"], det_out["person_scores"], now_sec)
+        due_rec = stream.last_clip_ms < 0 or (timestamp_ms - stream.last_clip_ms) >= 1000
+
+        step_out = self.pipe.step_frame(stream.state, rgb, now_sec, run_recognition=due_rec)
+        if due_rec:
+            stream.last_clip_ms = timestamp_ms
+
         persons: list[dict[str, Any]] = []
-        for track in active:
-            box = np.asarray(track["box_xyxy"], dtype=np.float64)
-            norm = np.clip(box / [width, height, width, height], 0.0, 1.0)
-            if norm[0] >= norm[2] or norm[1] >= norm[3]:
-                continue
-            track_id = int(track["track_id"])
-            persons.append({
-                "track_id": f"E{track_id}", "generation": 0,
-                "bbox": tuple(float(value) for value in norm),
-                "bbox_timestamp_ms": timestamp_ms,
-                **state.people_details.get(track_id, {}),
-            })
-
         events: list[dict[str, Any]] = []
-        if state.last_clip_ms < 0 or timestamp_ms - state.last_clip_ms >= 1000:
-            full_pixels = preprocess_frames(rgb[None], device=self.device).to(dtype=pipe.dtype)
-            full_feature = pipe.clip_enc.encode(full_pixels)["cls"].float().cpu().numpy()[0]
-            state.full_features.append(full_feature)
-            state.full_times.append(now_sec)
-            chosen = sorted(active, key=lambda item: -item["score"])[: self.max_active_tracks]
-            if chosen:
-                frame_tensor = torch.from_numpy(rgb).to(self.device).permute(2, 0, 1).unsqueeze(0).float() / 255.0
-                tight = [
-                    _preprocess_crop_gpu(
-                        frame_tensor,
-                        square_padded_box(track["box_xyxy"], width, height, pad_ratio=DEFAULT_PAD_RATIO),
-                        pipe.mean_t, pipe.std_t,
-                    )
-                    for track in chosen
-                ]
-                context = [
-                    _preprocess_crop_gpu(
-                        frame_tensor,
-                        square_padded_box(track["box_xyxy"], width, height, pad_ratio=CTX_PAD_RATIO),
-                        pipe.mean_t, pipe.std_t,
-                    )
-                    for track in chosen
-                ]
-                features = pipe.clip_enc.encode(torch.cat(tight + context, dim=0).to(dtype=pipe.dtype))["cls"].float().cpu().numpy()
-                tick_histories = []
-                for index, track in enumerate(chosen):
-                    tid = int(track["track_id"])
-                    history = state.histories.setdefault(tid, _TrackHistory(track_id=tid))
-                    history.timestamps.append(now_sec)
-                    history.boxes.append([float(v) for v in track["box_xyxy"]])
-                    history.clip_cls.append(features[index])
-                    history.det_valid.append(1.0)
-                    history.zones.append(zone_from_box(track["box_xyxy"], width, height))
-                    state.context_histories.setdefault(tid, []).append(features[index + len(chosen)])
-                    nearby = state.object_histories.setdefault(tid, Counter())
-                    for label in nearby_coco_objects(track["box_xyxy"], det_out):
-                        nearby[label] += 1
-                    x1, y1, x2, y2 = [max(0, round(float(v))) for v in track["box_xyxy"]]
-                    color, _ = extract_upper_clothing_color_from_crop(rgb[y1:max(y1 + 1, y2), x1:max(x1 + 1, x2)])
-                    if color != "unknown":
-                        history.clothing_votes[color] += 1
-                    tick_histories.append(history)
-
-                action_probs, role_probs, carry_probs = pipe._infer_r1_r2_r3_batch(tick_histories, width, height)
-                tick_number = len(state.full_times) - 1
-                new_track = any(history.track_id not in state.person_caption_cache for history in tick_histories)
-                if tick_number % 2 == 0 or new_track:
-                    captions, _ = self.engine._decode_c1_person_batch(
-                        tick_histories, state.context_histories, state.object_histories, width, height
-                    )
-                    for history, caption in zip(tick_histories, captions, strict=True):
-                        state.person_caption_cache[history.track_id] = caption
-
-                for index, history in enumerate(tick_histories):
-                    history.r1_probs.append(action_probs[index])
-                    history.r2_probs.append(role_probs[index])
-                    history.r3_probs.append(carry_probs[index])
-                    action_smoothed = np.mean(history.r1_probs[-3:], axis=0)
-                    action_index = int(action_smoothed.argmax())
-                    confidence = float(action_smoothed[action_index])
-                    action = pipe.action_names[action_index] if confidence >= self.engine.action_thresh else "unknown"
-                    role_index = int(role_probs[index].argmax())
-                    role = R2_INTERACTION_CLASSES[role_index] if float(role_probs[index][role_index]) >= pipe.r2_unknown_thresh else "unknown"
-                    carry = [name for offset, name in enumerate(R3_CARRY_ATTRS)
-                             if float(carry_probs[index][offset]) >= pipe.r3_thresholds[offset]]
-                    caption, clarity = state.person_caption_cache.get(history.track_id, ("", "unclear"))
-                    state.people_details[history.track_id] = {
-                        "action": action, "action_conf": round(confidence, 3),
-                        "role": role, "carry": carry, "caption": caption, "clarity": clarity,
-                    }
-                    if caption and caption != state.emitted_person_captions.get(history.track_id):
-                        state.emitted_person_captions[history.track_id] = caption
-                        events.append({
-                            "kind": "person_caption", "track_id": f"E{history.track_id}",
-                            "start_ms": int(history.timestamps[0] * 1000), "end_ms": timestamp_ms,
-                            "caption": caption,
-                            "payload": {"track_id": f"E{history.track_id}", "action": action,
-                                        "action_conf": round(confidence, 3), "role": role,
-                                        "carry": carry, "clarity": clarity},
-                        })
-
-            if state.last_scene_ms < 0 or timestamp_ms - state.last_scene_ms >= 4000:
-                scene, _ = self.engine._decode_c1_scene(state.full_features, state.full_times, now_sec)
-                if scene and scene != state.scene_caption:
-                    state.scene_caption = scene
+        for p in step_out.get("persons", []):
+            tid = int(p["track_id"])
+            box = tuple(float(v) for v in p["box"])
+            if box[0] >= box[2] or box[1] >= box[3]:
+                continue
+            action = str(p.get("r1_action", "unknown"))
+            action_conf = round(float(p.get("r1_conf", 0.0)), 3)
+            role = str(p.get("r2_object", "unknown"))
+            carry = list(p.get("r3_carry") or [])
+            caption = str(p.get("person_caption") or p.get("caption") or "")
+            clarity = str(p.get("person_clarity") or "unclear")
+            persons.append({
+                "track_id": f"E{tid}",
+                "generation": 0,
+                "bbox": box,
+                "bbox_timestamp_ms": timestamp_ms,
+                "action": action,
+                "action_conf": action_conf,
+                "role": role,
+                "carry": carry,
+                "caption": caption,
+                "clarity": clarity,
+            })
+            if due_rec and p.get("person_caption"):
+                p_cap = str(p["person_caption"])
+                if p_cap != stream.emitted_person_captions.get(tid):
+                    stream.emitted_person_captions[tid] = p_cap
+                    hist = stream.state.histories.get(tid)
+                    start_ms = int(hist.timestamps[0] * 1000) if (hist and hist.timestamps) else timestamp_ms
                     events.append({
-                        "kind": "scene_caption", "start_ms": timestamp_ms, "end_ms": timestamp_ms,
-                        "caption": scene, "payload": {"source": "C1-ActivityNet"},
+                        "kind": "person_caption",
+                        "track_id": f"E{tid}",
+                        "start_ms": min(start_ms, timestamp_ms),
+                        "end_ms": timestamp_ms,
+                        "caption": p_cap,
+                        "payload": {
+                            "track_id": f"E{tid}",
+                            "action": action,
+                            "action_conf": action_conf,
+                            "role": role,
+                            "carry": carry,
+                            "clarity": clarity,
+                        },
                     })
-                state.last_scene_ms = timestamp_ms
-            state.last_clip_ms = timestamp_ms
 
-        # Reattach current attributes after the slower 1 Hz analysis tick.
-        for person in persons:
-            person.update(state.people_details.get(int(person["track_id"][1:]), {}))
-        state.last_timestamp_ms = timestamp_ms
-        state.last_frame_index = frame_index
-        return {"persons": persons, "events": events,
-                "inference_ms": round((perf_counter() - start) * 1000, 2)}
+        if stream.last_window_start_sec is None:
+            stream.last_window_start_sec = now_sec
+        if (now_sec - stream.last_window_start_sec) >= self.summary_window_sec - 1e-6:
+            w_start = stream.last_window_start_sec
+            stream.last_window_start_sec = now_sec
+            summ = self.pipe.summarize_window(stream.state, start_sec=w_start, end_sec=now_sec)
+            sc_obj = summ.get("scene_summary") or {}
+            sc_text = str(sc_obj.get("text") or summ.get("summary") or "").strip()
+            if sc_text and sc_text != stream.scene_caption:
+                stream.scene_caption = sc_text
+                events.append({
+                    "kind": "scene_caption",
+                    "start_ms": max(0, round(w_start * 1000)),
+                    "end_ms": timestamp_ms,
+                    "caption": sc_text,
+                    "payload": {"source": "DirectionA-SceneSummary15s"},
+                })
+
+        stream.last_timestamp_ms = timestamp_ms
+        stream.last_frame_index = frame_index
+        return {
+            "persons": persons,
+            "events": events,
+            "inference_ms": round((perf_counter() - start) * 1000, 2),
+        }
 
     def finalize(self, session_id: str) -> list[dict[str, Any]]:
-        if self.engine is None or session_id not in self.streams:
+        if self.pipe is None or session_id not in self.streams:
             return []
-        state = self.streams[session_id]
-        events = []
-        for track_id, history in sorted(state.histories.items()):
-            for row in self.engine.pipe._finalize_track_rows(history):
-                caption, audit = self.engine.pipe.c2_model.generate_caption(
-                    row, self.engine.pipe.c2_tok, verify=True
-                )
-                end_ms = min(state.last_timestamp_ms, max(0, round(row.end_sec * 1000)))
+        stream = self.streams[session_id]
+        events: list[dict[str, Any]] = []
+        for track_id, history in sorted(stream.state.histories.items()):
+            for row in self.pipe._finalize_track_rows(history):
+                caption, audit = self.pipe.c2_model.generate_caption(row, self.pipe.c2_tok, verify=True)
+                end_ms = min(max(0, stream.last_timestamp_ms), max(0, round(row.end_sec * 1000)))
                 start_ms = min(end_ms, max(0, round(row.start_sec * 1000)))
                 events.append({
-                    "kind": "action_event", "track_id": f"E{track_id}",
-                    "start_ms": start_ms, "end_ms": end_ms, "caption": caption,
-                    "payload": {"track_id": f"E{track_id}", "action": row.action,
-                                "action_conf": row.action_conf, "role": row.object_interaction,
-                                "carry": row.carry_items, "zone": row.zone,
-                                "faithful": audit.get("faithful", False)},
+                    "kind": "action_event",
+                    "track_id": f"E{track_id}",
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "caption": caption,
+                    "payload": {
+                        "track_id": f"E{track_id}",
+                        "action": row.action,
+                        "action_conf": row.action_conf,
+                        "role": row.object_interaction,
+                        "carry": row.carry_items,
+                        "zone": row.zone,
+                        "faithful": audit.get("faithful", False),
+                    },
                 })
         return events

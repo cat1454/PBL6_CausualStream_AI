@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from online_lvc_pt.c1_person_model import CLARITY_LABELS, COCO_OBJ_LIST
+from online_lvc_pt.infra.pose_vitpose import camera_invariant_pose_features
 from online_lvc_pt.r1_model import (
     TRAJ_FEAT_DIM,
     camera_invariant_trajectory,
@@ -32,6 +33,7 @@ from online_lvc_v2.layers import CausalEncoderBlock, RMSNorm
 class C1PersonGPT2Config:
     clip_dim: int = 1024
     traj_dim: int = TRAJ_FEAT_DIM
+    pose_dim: int = 0
     coco_dim: int = len(COCO_OBJ_LIST)
     d_vis: int = 384
     n_heads: int = 6
@@ -51,7 +53,7 @@ class CausalVisualPrefixAdapter(nn.Module):
     def __init__(self, cfg: C1PersonGPT2Config) -> None:
         super().__init__()
         self.cfg = cfg
-        vis_in = cfg.clip_dim * 3 + cfg.traj_dim
+        vis_in = cfg.clip_dim * 3 + cfg.traj_dim + cfg.pose_dim
         self.vis_norm = nn.LayerNorm(vis_in)
         self.vis_proj = nn.Sequential(
             nn.Dropout(cfg.dropout),
@@ -90,10 +92,17 @@ class CausalVisualPrefixAdapter(nn.Module):
         ctx_cls: torch.Tensor,
         traj: torch.Tensor,
         coco_vec: torch.Tensor,
+        pose_seq: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(prefix_embeds [B, L+1, lm_dim], clarity_logits [B, 3])` strictly causally."""
         tr_inv = camera_invariant_trajectory(traj)
-        vis_in = torch.cat([tight_cls, causal_frame_diff(tight_cls), ctx_cls, tr_inv], dim=-1)
+        parts = [tight_cls, causal_frame_diff(tight_cls), ctx_cls, tr_inv]
+        if self.cfg.pose_dim > 0:
+            if pose_seq is None:
+                raise ValueError("pose_seq is required when cfg.pose_dim > 0")
+            p_feat = camera_invariant_pose_features(pose_seq) if pose_seq.shape[-1] == 51 else pose_seq
+            parts.append(p_feat)
+        vis_in = torch.cat(parts, dim=-1)
         h = self.vis_proj(self.vis_norm(vis_in))
         for blk in self.enc_blocks:
             h = blk(h, is_causal=True)
@@ -119,8 +128,9 @@ class C1PersonGPT2Captioner(nn.Module):
         ctx_cls: torch.Tensor,
         traj: torch.Tensor,
         coco_vec: torch.Tensor,
+        pose_seq: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.adapter(tight_cls, ctx_cls, traj, coco_vec)
+        return self.adapter(tight_cls, ctx_cls, traj, coco_vec, pose_seq=pose_seq)
 
     def sequence_nll(
         self,

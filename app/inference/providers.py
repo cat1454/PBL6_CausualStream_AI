@@ -217,7 +217,15 @@ class CausalEdgeInferenceProvider(RealInferenceProvider):
             raise RuntimeError("MPS is unavailable on this host")
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA is unavailable on this host")
-        runtime = CausalEdgeLiveRuntime(device, self.settings.causal_edge_max_tracks)
+        runtime = CausalEdgeLiveRuntime(
+            device,
+            self.settings.causal_edge_max_tracks,
+            use_sahi=self.settings.causal_edge_use_sahi,
+            c1_ckpt=self.settings.causal_edge_c1_ckpt,
+            c1_beams=self.settings.causal_edge_c1_beams,
+            c1_no_repeat=self.settings.causal_edge_c1_no_repeat,
+            summary_window_sec=self.settings.causal_edge_summary_window_sec,
+        )
         runtime.load()
         self.runtime = runtime
         self.ready = True

@@ -184,6 +184,7 @@ class R1Config:
     clip_dim: int = 1024
     traj_dim: int = TRAJ_FEAT_DIM
     pose_dim: int = 0
+    scene_dim: int = 0
     d_model: int = 256
     traj_d_model: int = 128
     num_heads: int = 4
@@ -291,6 +292,18 @@ class R1PersonActionHead(nn.Module):
             )
             self.pose_gate = nn.Linear(d, d)
 
+        if cfg.scene_dim > 0:
+            self.scene_norm = nn.LayerNorm(cfg.scene_dim)
+            self.scene_proj = nn.Sequential(
+                nn.Linear(cfg.scene_dim, d // 2),
+                nn.GELU(),
+                nn.Dropout(cfg.dropout * 0.5),
+                nn.Linear(d // 2, d),
+                nn.GELU(),
+            )
+            self.scene_gate = nn.Linear(d, d)
+            nn.init.constant_(self.scene_gate.bias, -1.5)
+
         self.fuse_norm = RMSNorm(d)
         if cfg.use_temporal:
             self.blocks = nn.ModuleList(
@@ -329,6 +342,7 @@ class R1PersonActionHead(nn.Module):
         traj_seq: torch.Tensor | None,
         pose_seq: torch.Tensor | None,
         valid_mask: torch.Tensor | None = None,
+        scene_seq: torch.Tensor | None = None,
     ) -> torch.Tensor:
         streams: list[torch.Tensor] = []
         if self.cfg.use_appearance:
@@ -354,6 +368,13 @@ class R1PersonActionHead(nn.Module):
             h_p = self.pose_proj(self.pose_norm(pose_seq))
             streams.append(h_p * torch.sigmoid(self.pose_gate(h_p)))
 
+        if self.cfg.scene_dim > 0 and scene_seq is not None:
+            # Confidence-gated residual: last channel of scene_seq is calibration conf in [0, 1],
+            # so cold-start (scene_seq == 0) contributes identically 0.0 without perturbing core streams.
+            sc_conf = scene_seq[..., -1:].clamp(0.0, 1.0)
+            h_sc = self.scene_proj(self.scene_norm(scene_seq))
+            streams.append(h_sc * torch.sigmoid(self.scene_gate(h_sc)) * sc_conf)
+
         fused = streams[0]
         for s in streams[1:]:
             fused = fused + s
@@ -366,6 +387,7 @@ class R1PersonActionHead(nn.Module):
         pose_seq: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
         grl_lambda: float = 0.0,
+        scene_seq: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Return strictly causal per-step `logits` `[B, T, C]` and `hidden` `[B, T, D]`."""
         if self.cfg.fusion_mode == "late_gated":
@@ -401,7 +423,7 @@ class R1PersonActionHead(nn.Module):
                 out["cam_logits"] = self.cam_head(grad_reverse(h_app, grl_lambda))
             return out
 
-        h = self._encode_modalities(clip_seq, traj_seq, pose_seq, valid_mask=valid_mask)
+        h = self._encode_modalities(clip_seq, traj_seq, pose_seq, valid_mask=valid_mask, scene_seq=scene_seq)
         if self.cfg.use_temporal:
             for blk in self.blocks:
                 h = blk(h, is_causal=True)

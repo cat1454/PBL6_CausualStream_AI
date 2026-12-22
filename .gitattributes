@@ -1,3 +1,4 @@
 PBL6_AI/pbl6_ai_package/weights/vocabulary.json -text -diff
 PBL6_AI/pbl6_ai_package/weights/chapter_vocabulary.json -text -diff
 PBL6_AI/pbl6_ai_package/weights/pure_bpe_vocab.json -text -diff
+vendor/causal_edge_live_caption/output/**/*.json -text

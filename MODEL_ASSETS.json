@@ -15,28 +15,20 @@
       "vocab_sha256": "beaa43d903d86f6ed6aeb9a719981db0971218aa1f7334fadf9de28062035399"
     },
     "causal_edge_live": {
-      "c1_person_gpt2_path": "vendor/causal_edge_live_caption/output/pt_n4/c1_person_gpt2/best.pt",
-      "c1_person_gpt2_sha256": "dff36886319237fb907f94050fc3f599a93d9ba600b11f66a56eab7ba03ebfd0",
-      "c1_activitynet_path": "vendor/causal_edge_live_caption/output/pt_c1/main_s22/best.pt",
-      "c1_activitynet_sha256": "cdf29af4229ea600a740f13643e3116d5b5aff1578d05915a802ca38aa0b4c7f",
-      "r1_app_path": "vendor/causal_edge_live_caption/output/pt_n1_part_a/r1a_app_temporal_causal.pt",
-      "r1_app_sha256": "90a7052b50854dda12d9b8f202d86a72756b9c1529a5278f1a8f5a7a2e0b5a89",
-      "r1_traj_path": "vendor/causal_edge_live_caption/output/pt_n1_part_a/r1a_traj_only_ema.pt",
-      "r1_traj_sha256": "99f31718d2f6df8ff48171a45fb29695163962ce52576a55676f40f527286aa2",
+      "r1_v3_path": "vendor/causal_edge_live_caption/output/pt_scene_memory_full/r1_v3_scene4d_dev_winner.pt",
+      "r1_v3_sha256": "89d9149209738e9e016d250432cdf91663ac0ebd4edf7bed02c80d92c2dba383",
       "r2_path": "vendor/causal_edge_live_caption/output/pt_n2/r2_late_gated_det.pt",
       "r2_sha256": "4d4ee3983321c353947517d68af7c5c47b811d19595df4d7bd8ca2d471973e27",
       "r3_path": "vendor/causal_edge_live_caption/output/pt_n2/r3_causal_temporal_det.pt",
       "r3_sha256": "78cd17ecc12ce94b0f0a14049f6ab149ae8dba9b7a852b1b6d420e0addbc5c75",
-      "r4_path": "vendor/causal_edge_live_caption/output/pt_n3/r4_causal_trained.pt",
-      "r4_sha256": "e85c14585d0e94aeb90fbb9b3d90dfe9ce586984b01a2040475df1c6c4c21b52",
+      "r4_v2_path": "vendor/causal_edge_live_caption/output/pt_r4_v2/r4_v2_causal_trained.pt",
+      "r4_v2_sha256": "50ce91e695a56c4b87441e45a716894a981ad684ae81f80efc745d0a7ed522fe",
       "c2_path": "vendor/causal_edge_live_caption/output/pt_stage3/c2_event_captioner.pt",
       "c2_sha256": "bedd28ee7aae0096db7265fff07f9d02b2e0233e1dc547156abd52714eca5893",
+      "c1_person_path": "vendor/causal_edge_live_caption/output/pt_c1_refined/A_gru_s42_lr0.5_f1_T2.pt",
+      "c1_person_sha256": "fed049d429f0ab09731fe4ca6f7ff6f83378d1c12dd67716a823cd720420e014",
       "report_path": "vendor/causal_edge_live_caption/output/pt_n1_part_a/N1_PART_A_REPORT.json",
-      "report_sha256": "11c42da4710da42524aae78f17cdf1872d10477b593a1c9765ca358f2f1cc454",
-      "scene_vocab_path": "vendor/causal_edge_live_caption/output/pt_c1/main_s22/pure_bpe_vocab.json",
-      "scene_vocab_sha256": "46e1493cea4192f907d2a2d5be9476e3c678203f69fecc9248168966b4bbc565",
-      "train_vocab_path": "vendor/causal_edge_live_caption/output/pt_e8/train_vocab.json",
-      "train_vocab_sha256": "ec8d04c28d9bbc574cfce75a30434bb552aa66a2816bd9d51a0bbb8ac6ef4d10"
+      "report_sha256": "11c42da4710da42524aae78f17cdf1872d10477b593a1c9765ca358f2f1cc454"
     }
   }
 }

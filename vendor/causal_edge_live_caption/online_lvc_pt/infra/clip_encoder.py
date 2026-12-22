@@ -37,17 +37,13 @@ INPUT_SIZE = 224
 def preprocess_frames(frames_u8: np.ndarray, size: int = INPUT_SIZE, device: str | torch.device = "cpu"
                       ) -> torch.Tensor:
     """[N, H, W, 3] uint8 RGB -> [N, 3, size, size] float32 on `device`, CLIP-normalised."""
-    # PyTorch 2.5 has no antialiased bicubic resize on MPS. Resize on CPU, then
-    # transfer the small CLIP input once, instead of requiring global MPS fallback.
-    resize_device = "cpu" if str(device).startswith("mps") else device
-    x = torch.from_numpy(np.ascontiguousarray(frames_u8)).to(resize_device).permute(0, 3, 1, 2).float() / 255.0
+    x = torch.from_numpy(np.ascontiguousarray(frames_u8)).to(device).permute(0, 3, 1, 2).float() / 255.0
     h, w = x.shape[-2:]
     scale = size / min(h, w)
     nh, nw = max(size, round(h * scale)), max(size, round(w * scale))
     x = F.interpolate(x, size=(nh, nw), mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
     top, left = (nh - size) // 2, (nw - size) // 2
     x = x[:, :, top:top + size, left:left + size]
-    x = x.to(device)
     mean = torch.tensor(CLIP_MEAN, device=x.device).view(1, 3, 1, 1)
     std = torch.tensor(CLIP_STD, device=x.device).view(1, 3, 1, 1)
     return (x - mean) / std
@@ -91,3 +87,102 @@ class FrozenClipImageEncoder(nn.Module):
         return {**self.provenance.as_record(), "outputs": {"cls": "pooler_output (post-LN CLS)",
                                                            "proj": "visual_projection(cls)"},
                 "preprocess": f"short side {INPUT_SIZE} bicubic+antialias, centre crop, CLIP mean/std"}
+
+
+class FrozenClipTextEncoder(nn.Module):
+    """Wraps a CLIP text tower and its projection; frozen, always in eval mode."""
+
+    def __init__(self, model: nn.Module, tokenizer: Any, provenance: ModelProvenance = CLIP_L14):
+        super().__init__()
+        self.model = model
+        self.tokenizer = tokenizer
+        self.provenance = provenance
+        for p in self.parameters():
+            p.requires_grad_(False)
+        super().train(False)
+
+    def train(self, mode: bool = True) -> FrozenClipTextEncoder:
+        return super().train(False)
+
+    @torch.no_grad()
+    def encode(self, texts: list[str], batch_size: int = 256) -> torch.Tensor:
+        """Encode `texts` -> `[N, 768]` float32 `text_embeds` (projected, not L2-normalised)."""
+        proj_dim = int(getattr(self.model.config, "projection_dim", 768))
+        if not texts:
+            return torch.empty((0, proj_dim), dtype=torch.float32)
+        device = next(self.parameters()).device
+        chunks: list[torch.Tensor] = []
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start : start + batch_size]
+            enc = self.tokenizer(
+                batch,
+                padding=True,
+                truncation=True,
+                max_length=77,
+                return_tensors="pt",
+            )
+            enc = {k: v.to(device) for k, v in enc.items()}
+            emb = self.model(**enc).text_embeds
+            chunks.append(emb.detach().float().cpu())
+        return torch.cat(chunks, dim=0)
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        device: str = "cuda",
+        dtype: torch.dtype = torch.float16,
+        verify: bool = True,
+        provenance: ModelProvenance = CLIP_L14,
+    ) -> FrozenClipTextEncoder:
+        from huggingface_hub import hf_hub_download
+        from transformers import CLIPTextModelWithProjection, CLIPTokenizerFast
+
+        weights = hf_hub_download(
+            provenance.name,
+            "model.safetensors",
+            revision=provenance.revision,
+            local_files_only=True,
+        )
+        if verify:
+            provenance.verify(Path(weights))
+        tokenizer = CLIPTokenizerFast.from_pretrained(
+            provenance.name,
+            revision=provenance.revision,
+            local_files_only=True,
+        )
+        model = CLIPTextModelWithProjection.from_pretrained(
+            provenance.name,
+            revision=provenance.revision,
+            local_files_only=True,
+        )
+        model = model.to(device=device, dtype=dtype)
+        return cls(model, tokenizer, provenance)
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            **self.provenance.as_record(),
+            "outputs": {"text_embeds": "768-d projected text embedding (not L2-normalised)"},
+            "max_length": 77,
+        }
+
+
+def load_clip_visual_projection(
+    device: str | torch.device = "cpu",
+    provenance: ModelProvenance = CLIP_L14,
+    verify: bool = True,
+) -> torch.Tensor:
+    """Read only `visual_projection.weight` `[768, 1024]` from the cached CLIP safetensors."""
+    from huggingface_hub import hf_hub_download
+    from safetensors import safe_open
+
+    weights = hf_hub_download(
+        provenance.name,
+        "model.safetensors",
+        revision=provenance.revision,
+        local_files_only=True,
+    )
+    if verify:
+        provenance.verify(Path(weights))
+    with safe_open(weights, framework="pt", device="cpu") as fh:
+        w = fh.get_tensor("visual_projection.weight").float()
+    return w.to(device)

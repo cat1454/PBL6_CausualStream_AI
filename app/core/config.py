@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     scratch110k_device: str = Field(default="auto", alias="SCRATCH110K_DEVICE")
     causal_edge_device: str = Field(default="auto", alias="CAUSAL_EDGE_DEVICE")
     causal_edge_max_tracks: int = Field(default=4, ge=1, le=8, alias="CAUSAL_EDGE_MAX_TRACKS")
+    causal_edge_use_sahi: bool = Field(default=False, alias="CAUSAL_EDGE_USE_SAHI")
+    causal_edge_c1_ckpt: str | None = Field(default=None, alias="CAUSAL_EDGE_C1_CKPT")
+    causal_edge_c1_beams: int | None = Field(default=None, ge=1, le=8, alias="CAUSAL_EDGE_C1_BEAMS")
+    causal_edge_c1_no_repeat: int = Field(default=3, ge=0, le=6, alias="CAUSAL_EDGE_C1_NO_REPEAT")
+    causal_edge_summary_window_sec: float = Field(default=15.0, ge=5.0, le=120.0, alias="CAUSAL_EDGE_SUMMARY_WINDOW_SEC")
     scratch110k_window_ms: int = Field(default=4000, ge=1000, le=30000, alias="SCRATCH110K_WINDOW_MS")
     scratch110k_interval_ms: int = Field(
         default=4000, ge=250, le=30000, alias="SCRATCH110K_INTERVAL_MS"

@@ -1,6 +1,9 @@
 import asyncio
 import base64
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -432,4 +435,25 @@ async def test_real_stream_uses_four_past_frames_and_skips_empty_caption():
     assert len(provider.runtime.windows) == 2
     assert provider.runtime.windows[0][1] == [0, 500, 1_000, 1_500]
     assert provider.runtime.windows[1][1] == [3_000, 3_500, 4_000, 4_500]
+
+
+def test_causal_edge_live_json_assets_match_sha256():
+    root = Path(__file__).resolve().parents[1]
+    assets = json.loads((root / "MODEL_ASSETS.json").read_text(encoding="utf-8"))["assets"][
+        "causal_edge_live"
+    ]
+    json_entries = [
+        (rel_path, assets[field.replace("_path", "_sha256")])
+        for field, rel_path in assets.items()
+        if field.endswith("_path") and rel_path.endswith(".json")
+    ]
+    assert json_entries
+    for rel_path, expected in json_entries:
+        path = root / rel_path
+        assert path.is_file(), f"Missing tracked JSON asset: {rel_path}"
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        assert actual.lower() == expected.lower(), (
+            f"SHA-256 mismatch for {rel_path} (expected {expected}, got {actual}). "
+            "Check CRLF/LF line endings and re-checkout the file from Git."
+        )
 

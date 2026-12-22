@@ -55,6 +55,8 @@ Kiểm tra assets mà không nạp model:
 `.venv-portable/bin/python scripts/verify_model_assets.py scratch110k` hoặc `causal_edge_live`.
 Trên Windows thay `.venv-portable/bin/python` bằng `.venv-portable\Scripts\python.exe`.
 Dùng `all` chỉ khi đã cung cấp đủ cả ba model.
+Nếu bản clone Windows sẵn có sau khi pull vẫn báo `MISMATCH` cho các file `.json`,
+hãy xóa các file JSON đó rồi chạy `git checkout -- <đường dẫn file>` một lần để khôi phục đúng định dạng dòng LF.
 
 ## Chạy
 
