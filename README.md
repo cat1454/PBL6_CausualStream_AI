@@ -30,7 +30,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --workers 1
 
 ## Causal Edge Live
 
-The `causal_edge_live` option integrates the pinned [causal-edge-live-caption](https://github.com/cat1454/causal-edge-live-caption) pipeline into the existing frame WebSocket. It detects people on incoming frames, produces per-person and scene captions, and generates final action events when the session ends. Bounding boxes cover all detected people; `CAUSAL_EDGE_MAX_TRACKS` limits only deeper per-person analysis. Setup and Mac M4 measurements are in [CAUSAL_EDGE_INTEGRATION.md](CAUSAL_EDGE_INTEGRATION.md).
+The `causal_edge_live` option integrates [causal-edge-live-caption Live v2.0.0](https://github.com/cat1454/causal-edge-live-caption/releases/tag/live-v2.0.0) into the existing frame WebSocket. It detects people on incoming frames, produces per-person captions and 15-second scene summaries, and generates final action events when the session ends. Bounding boxes cover all detected people; `CAUSAL_EDGE_MAX_TRACKS` limits only deeper per-person analysis. Setup and the earlier adapter's Mac M4 measurements are in [CAUSAL_EDGE_INTEGRATION.md](CAUSAL_EDGE_INTEGRATION.md).
 
 ## Mock mode
 

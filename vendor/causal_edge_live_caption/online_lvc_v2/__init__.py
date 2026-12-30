@@ -1,1 +1,105 @@
-"""Minimal shared utilities from `online_lvc_v2` (`bpe`, `layers`) used by Direction A."""
+"""OnlineLVC-V2-PureScratch: 100% Pure PyTorch & Pure NumPy Online Live Video Captioning.
+
+Zero external pretrained weights, zero `torchvision.models`, zero `nn.Transformer*`,
+zero `scipy`, zero external tokenizer libraries.
+"""
+
+from .backbone import (
+    Causal2Plus1DVideoBackbone,
+    CausalFrameDiffStem,
+    DualPathSpatialRouter,
+)
+from .bpe import PureBPETokenizer
+from .layers import (
+    CausalConv2Plus1D,
+    CausalEncoderBlock,
+    CausalResidual2Plus1DBlock,
+    CausalSEBlock,
+    CrossAttnDecoderBlock,
+    PerFrameGroupNorm,
+    PureMultiHeadAttention,
+    RMSNorm,
+    RotaryEmbedding,
+    SwiGLU,
+    compute_symmetric_infonce_pure,
+    interval_giou_pure,
+    sigmoid_focal_loss_pure,
+    weighted_cluster_pure,
+)
+from .model import (
+    V2_MODEL_NAMES,
+    CausalStreamBoundaryModuleV2,
+    OnlineLVCV2Config,
+    OnlineLVCV2PureScratch,
+    OnlineTokenMemoryPure,
+    OnlineV2StreamState,
+    PureCrossAttnDecoder,
+    build_v2_purescratch_model,
+)
+from .semantics import (
+    CORE_OBJECTS,
+    CORE_VERBS,
+    build_train_bow_lookup,
+    encode_bow_targets,
+    encode_object_targets,
+    encode_verb_targets,
+    infer_input_mode,
+)
+from .tracker import (
+    CausalMotionBlobDetector,
+    OnlineHungarianTracker,
+    TrackState,
+    ZeroPretrainMultiRegionPipeline,
+    cluster_interacting_tracks,
+    compute_box_iou,
+    compute_track_motion_energy,
+    crop_cluster_clip,
+    expand_box_with_margin,
+    pure_hungarian_assign,
+)
+
+__all__ = [
+    "CORE_OBJECTS",
+    "CORE_VERBS",
+    "V2_MODEL_NAMES",
+    "Causal2Plus1DVideoBackbone",
+    "CausalConv2Plus1D",
+    "CausalEncoderBlock",
+    "CausalFrameDiffStem",
+    "CausalMotionBlobDetector",
+    "CausalResidual2Plus1DBlock",
+    "CausalSEBlock",
+    "CausalStreamBoundaryModuleV2",
+    "CrossAttnDecoderBlock",
+    "DualPathSpatialRouter",
+    "OnlineHungarianTracker",
+    "OnlineLVCV2Config",
+    "OnlineLVCV2PureScratch",
+    "OnlineTokenMemoryPure",
+    "OnlineV2StreamState",
+    "PerFrameGroupNorm",
+    "PureBPETokenizer",
+    "PureCrossAttnDecoder",
+    "PureMultiHeadAttention",
+    "RMSNorm",
+    "RotaryEmbedding",
+    "SwiGLU",
+    "TrackState",
+    "ZeroPretrainMultiRegionPipeline",
+    "build_train_bow_lookup",
+    "build_v2_purescratch_model",
+    "cluster_interacting_tracks",
+    "compute_box_iou",
+    "compute_symmetric_infonce_pure",
+    "compute_track_motion_energy",
+    "crop_cluster_clip",
+    "encode_bow_targets",
+    "encode_object_targets",
+    "encode_verb_targets",
+    "expand_box_with_margin",
+    "infer_input_mode",
+    "interval_giou_pure",
+    "pure_hungarian_assign",
+    "sigmoid_focal_loss_pure",
+    "weighted_cluster_pure",
+]

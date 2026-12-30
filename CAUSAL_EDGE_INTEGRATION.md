@@ -1,18 +1,21 @@
 # Causal Edge Live integration
 
-Source: [cat1454/causal-edge-live-caption](https://github.com/cat1454/causal-edge-live-caption), commit `27ce81a4b8de75404a34e351918e1de7a32d3dad` (Apache-2.0). Selected upstream runtime source is under `vendor/causal_edge_live_caption/` with its LICENSE. Local changes make PyTorch 2.5 MPS preprocessing run on CPU and place small heads and text decoders on CPU while D-FINE-M and CLIP run on MPS.
+Source: [cat1454/causal-edge-live-caption](https://github.com/cat1454/causal-edge-live-caption), Live v2.0.0 commit `61d804533488dcd99f5d538f0cb1f6bd6c68d836` (Apache-2.0). The vendored runtime source is under `vendor/causal_edge_live_caption/` with its LICENSE. The AI Service calls `LivePerPersonPipeline.step_frame()` with separate state per session. On MPS, preprocessing and small heads/text decoders use CPU while D-FINE-M and CLIP run on MPS. Live v2 still needs an MPS runtime benchmark.
 
 ## Setup
 
-From `product/ai`, use Python 3.11 and install `python -m pip install -e '.[real,edge,dev]'`. On Windows PowerShell use `python -m pip install -e ".[real,edge,dev]"`. Download the eight live checkpoints, with SHA-256 verification:
+From `product/ai`, use Python 3.11 and install `python -m pip install -e '.[real,edge,dev]'`. On Windows PowerShell use `python -m pip install -e ".[real,edge,dev]"`. Download the six Live v2 checkpoints (203.60 MB), with SHA-256 verification:
 
 ```bash
 cd vendor/causal_edge_live_caption
 python -m scripts.download_weights --preset live
+python -m scripts.download_weights --preset live --verify-only
 cd ../..
 ```
 
-The downloaded `.pt` files stay on the AI host and are ignored by Git. First use also downloads pinned D-FINE-M, CLIP ViT-L/14, and distilgpt2 files from Hugging Face into the local cache; allow roughly 3 GB plus runtime memory. Set `CAUSAL_EDGE_DEVICE=auto` and `CAUSAL_EDGE_MAX_TRACKS=4` in `.env`, or leave their defaults. `auto` chooses MPS on Apple Silicon, CUDA if available, otherwise CPU. Start **one** AI worker: `python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --workers 1`. Choose **Causal Edge Live** before starting Video or Live analysis.
+The downloaded `.pt` files stay on the AI host and are ignored by Git. First use also downloads pinned D-FINE-M, CLIP ViT-L/14, and ViTPose+ files from Hugging Face into the local cache; allow several GB plus runtime memory. Set `CAUSAL_EDGE_DEVICE=auto` and `CAUSAL_EDGE_MAX_TRACKS=4` in `.env`, or leave their defaults. `auto` chooses MPS on Apple Silicon, CUDA if available, otherwise CPU. Start **one** AI worker: `python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --workers 1`. Choose **Causal Edge Live v2** before starting Video or Live analysis.
+
+`CAUSAL_EDGE_USE_SAHI=false` keeps one detector view per incoming frame. Set it to `true` to enable the upstream 2×2 small-person detection path; this costs additional inference time. The repository's SAHI benchmark does not describe the default configuration here.
 
 After the Hugging Face files have been cached, the AI service can run without a Hugging Face connection by setting `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` in its environment.
 
@@ -20,11 +23,11 @@ Its own D-FINE-M and CausalByteTracker provide bounding boxes; `PERSON_DETECTOR_
 
 ## Data flow
 
-Frontend sends JPEG frames at 250 ms intervals to Backend over WebSocket. Backend forwards each frame to AI. AI returns an `observation` with normalized bounding boxes for all detected people and attributes for up to `CAUSAL_EDGE_MAX_TRACKS` active tracks, zero or more `analysis_event` messages (`person_caption`, `scene_caption`), then `no_event` to acknowledge the frame. A 1 Hz CLIP/heads tick and 4-second scene caption tick run inside AI. On session completion, R4/C2 generates `action_event` records; Backend stores them in its existing caption event table with `event_type` and JSON `event_payload`. Frontend loads these final records after completion. No database migration is needed for these event kinds.
+Frontend sends JPEG frames at 250 ms intervals to Backend over WebSocket. Backend forwards each frame to AI. AI returns an `observation` with normalized bounding boxes for all detected people and attributes for up to `CAUSAL_EDGE_MAX_TRACKS` active tracks, zero or more `analysis_event` messages (`person_caption`, `scene_caption`), then `no_event` to acknowledge the frame. A 1 Hz recognition tick runs inside AI. Every completed 15-second window with recognized actions emits a `scene_caption` containing the v2 scene summary and structured people/actions. On session completion, R4/C2 generates `action_event` records and the final partial-window summary. Backend stores the summary on each analysis window; Frontend displays it under “Cụm 15 giây”. Apply Backend migration `0015_edge_scene_summaries` before running this version. Empty windows remain without summary.
 
-## Mac M4 Pro measurement
+## Historical Mac M4 Pro measurement (pre-v2 adapter)
 
-Measured 5 Dec 2026 with the first 6–8 seconds of `product/input/Metric/video1.mp4`, resized to 640×360 at 4 fps. These are local trials, not accuracy scores or guaranteed throughput:
+Measured with the old commit `27ce81a` on 5 Dec 2026 with the first 6–8 seconds of `product/input/Metric/video1.mp4`, resized to 640×360 at 4 fps. These figures do not measure Live v2 and are not accuracy scores or guaranteed throughput:
 
 | Trial | Video analyzed | Wall time | Notes |
 | --- | ---: | ---: | --- |

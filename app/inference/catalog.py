@@ -60,7 +60,7 @@ def model_catalog(settings: Settings) -> dict[str, ModelSpec]:
     specs = [
         ModelSpec("full075", "Full075 Qwen3-VL-2B", 4, 500, 1500, 3000, ("caption",), (full / "model.safetensors", full / "full-manifest.json")),
         ModelSpec("scratch110k", "Scratch110k Conv3D Transformer", 16, 250, settings.scratch110k_window_ms, settings.scratch110k_interval_ms, ("caption",), (scratch, vocab)),
-        ModelSpec("causal_edge_live", "Causal Edge Live", 1, 250, 4000, 1000,
+        ModelSpec("causal_edge_live", "Causal Edge Live v2", 1, 250, 15000, 1000,
                   ("bbox", "person_caption", "scene_caption", "action_event"),
                   tuple(VENDOR_ROOT / name for name in REQUIRED_FILES)),
     ]

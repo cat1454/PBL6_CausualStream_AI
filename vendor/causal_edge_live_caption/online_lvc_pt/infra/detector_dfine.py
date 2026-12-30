@@ -8,6 +8,7 @@ Kaggle extraction and local live inference share identical preprocessing.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -186,6 +187,228 @@ class FrozenDFinePersonDetector(nn.Module):
                     "object_groups": o_groups,
                 })
         return results
+
+    @torch.no_grad()
+    def detect_persons_and_objects_sahi_2x2(
+        self,
+        frame_rgb: np.ndarray,
+        person_threshold: float = 0.25,
+        object_threshold: float = 0.30,
+        overlap: float = 0.18,
+        nms_iou: float = 0.55,
+    ) -> dict[str, Any]:
+        """Single 5-view batched forward pass: SAHI 2x2 persons + full-frame view-0 COCO surveillance objects.
+
+        Returns the exact same per-frame dict schema as `detect_persons_and_objects(...)[0]`,
+        strictly per-frame causal (zero temporal lookahead).
+        """
+        h, w = frame_rgb.shape[:2]
+        tw = round(w * (0.5 + 0.5 * overlap))
+        th = round(h * (0.5 + 0.5 * overlap))
+        xs = [0, max(0, w - tw)]
+        ys = [0, max(0, h - th)]
+        views: list[np.ndarray] = [frame_rgb]
+        offsets: list[tuple[int, int, int, int]] = [(0, 0, w, h)]
+        for y0 in ys:
+            for x0 in xs:
+                crop = frame_rgb[y0 : y0 + th, x0 : x0 + tw]
+                views.append(crop)
+                offsets.append((x0, y0, crop.shape[1], crop.shape[0]))
+
+        p = next(self.model.parameters())
+        device, dtype = p.device, p.dtype
+        obj_ids = sorted(COCO_SURVEILLANCE_OBJECTS)
+        obj_ids_t = torch.tensor(obj_ids, device=device, dtype=torch.long)
+
+        pix = torch.cat(
+            [preprocess_detector_frames(v[None], INPUT_SIZE, device=device) for v in views],
+            dim=0,
+        ).to(dtype=dtype)
+        out = self.model(pixel_values=pix)
+        probs = out.logits.float().sigmoid()  # [5, Q, 80]
+        pred_boxes = out.pred_boxes.float()  # [5, Q, 4]
+
+        # 1. Fuse SAHI 2x2 + full-frame person detections across all 5 views via greedy NMS.
+        p_probs = probs[:, :, PERSON_CLASS_ID]
+        all_boxes: list[np.ndarray] = []
+        all_scores: list[np.ndarray] = []
+        for bi, (ox, oy, vw, vh) in enumerate(offsets):
+            keep = p_probs[bi] >= person_threshold
+            if not bool(keep.any()):
+                continue
+            bx = _cxcywh_to_xyxy_scaled(pred_boxes[bi, keep], vh, vw).cpu().numpy().astype(np.float32)
+            bx[:, [0, 2]] += float(ox)
+            bx[:, [1, 3]] += float(oy)
+            all_boxes.append(bx)
+            all_scores.append(p_probs[bi, keep].cpu().numpy().astype(np.float32))
+
+        if all_boxes:
+            boxes = np.concatenate(all_boxes, axis=0)
+            scores = np.concatenate(all_scores, axis=0)
+            order = np.argsort(-scores)
+            kept: list[int] = []
+            areas = np.maximum(0.0, boxes[:, 2] - boxes[:, 0]) * np.maximum(0.0, boxes[:, 3] - boxes[:, 1])
+            for idx in order.tolist():
+                b = boxes[idx]
+                drop = False
+                for k in kept:
+                    kb = boxes[k]
+                    ix1, iy1 = max(b[0], kb[0]), max(b[1], kb[1])
+                    ix2, iy2 = min(b[2], kb[2]), min(b[3], kb[3])
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    union = areas[idx] + areas[k] - inter
+                    if union > 0.0 and (inter / union) >= nms_iou:
+                        drop = True
+                        break
+                if not drop:
+                    kept.append(idx)
+            p_boxes_np = boxes[kept]
+            p_scores_np = scores[kept]
+        else:
+            p_boxes_np = np.zeros((0, 4), dtype=np.float32)
+            p_scores_np = np.zeros((0,), dtype=np.float32)
+
+        # 2. Extract COCO surveillance objects from full-frame view 0 (zero extra forward pass).
+        sub_probs = probs[0][:, obj_ids_t]  # [Q, M]
+        o_sc, o_rel = sub_probs.max(dim=-1)
+        o_keep = o_sc >= object_threshold
+        if bool(o_keep.any()):
+            osc = o_sc[o_keep]
+            obx = _cxcywh_to_xyxy_scaled(pred_boxes[0, o_keep], h, w)
+            ocls = obj_ids_t[o_rel[o_keep]]
+            oord = torch.argsort(osc, descending=True)
+            o_boxes_np = obx[oord].cpu().numpy().astype(np.float32)
+            o_scores_np = osc[oord].cpu().numpy().astype(np.float32)
+            o_cls_np = ocls[oord].cpu().numpy().astype(np.int64)
+            o_labels = [COCO_SURVEILLANCE_OBJECTS[int(c)][0] for c in o_cls_np]
+            o_groups = [COCO_SURVEILLANCE_OBJECTS[int(c)][1] for c in o_cls_np]
+        else:
+            o_boxes_np = np.zeros((0, 4), dtype=np.float32)
+            o_scores_np = np.zeros((0,), dtype=np.float32)
+            o_cls_np = np.zeros((0,), dtype=np.int64)
+            o_labels, o_groups = [], []
+
+        return {
+            "person_boxes": p_boxes_np,
+            "person_scores": p_scores_np,
+            "object_boxes": o_boxes_np,
+            "object_scores": o_scores_np,
+            "object_class_ids": o_cls_np,
+            "object_labels": o_labels,
+            "object_groups": o_groups,
+        }
+
+    @torch.no_grad()
+    def detect_persons_and_objects_adaptive_sahi(
+        self,
+        frame_rgb: np.ndarray,
+        active_tiles: Sequence[int] = (0, 1, 2, 3),
+        person_threshold: float = 0.25,
+        object_threshold: float = 0.30,
+        overlap: float = 0.18,
+        nms_iou: float = 0.55,
+    ) -> dict[str, Any]:
+        """Single `(1 + len(active_tiles))`-view batched forward pass for Adaptive SAHI (Approach #4C).
+
+        `active_tiles` selects a subset of quadrant indices `0..3` (`TL, TR, BL, BR`) alongside full-frame view 0.
+        When `active_tiles == (0, 1, 2, 3)`, matches `detect_persons_and_objects_sahi_2x2` identically.
+        """
+        h, w = frame_rgb.shape[:2]
+        tw = round(w * (0.5 + 0.5 * overlap))
+        th = round(h * (0.5 + 0.5 * overlap))
+        xs = [0, max(0, w - tw)]
+        ys = [0, max(0, h - th)]
+        all_tile_coords = [(x0, y0) for y0 in ys for x0 in xs]  # 0:TL, 1:TR, 2:BL, 3:BR
+
+        views: list[np.ndarray] = [frame_rgb]
+        offsets: list[tuple[int, int, int, int]] = [(0, 0, w, h)]
+        for ti in active_tiles:
+            x0, y0 = all_tile_coords[int(ti)]
+            crop = frame_rgb[y0 : y0 + th, x0 : x0 + tw]
+            views.append(crop)
+            offsets.append((x0, y0, crop.shape[1], crop.shape[0]))
+
+        p = next(self.model.parameters())
+        device, dtype = p.device, p.dtype
+        obj_ids = sorted(COCO_SURVEILLANCE_OBJECTS)
+        obj_ids_t = torch.tensor(obj_ids, device=device, dtype=torch.long)
+
+        pix = torch.cat(
+            [preprocess_detector_frames(v[None], INPUT_SIZE, device=device) for v in views],
+            dim=0,
+        ).to(dtype=dtype)
+        out = self.model(pixel_values=pix)
+        probs = out.logits.float().sigmoid()
+        pred_boxes = out.pred_boxes.float()
+
+        p_probs = probs[:, :, PERSON_CLASS_ID]
+        all_boxes: list[np.ndarray] = []
+        all_scores: list[np.ndarray] = []
+        for bi, (ox, oy, vw, vh) in enumerate(offsets):
+            keep = p_probs[bi] >= person_threshold
+            if not bool(keep.any()):
+                continue
+            bx = _cxcywh_to_xyxy_scaled(pred_boxes[bi, keep], vh, vw).cpu().numpy().astype(np.float32)
+            bx[:, [0, 2]] += float(ox)
+            bx[:, [1, 3]] += float(oy)
+            all_boxes.append(bx)
+            all_scores.append(p_probs[bi, keep].cpu().numpy().astype(np.float32))
+
+        if all_boxes:
+            boxes = np.concatenate(all_boxes, axis=0)
+            scores = np.concatenate(all_scores, axis=0)
+            order = np.argsort(-scores)
+            kept: list[int] = []
+            areas = np.maximum(0.0, boxes[:, 2] - boxes[:, 0]) * np.maximum(0.0, boxes[:, 3] - boxes[:, 1])
+            for idx in order.tolist():
+                b = boxes[idx]
+                drop = False
+                for k in kept:
+                    kb = boxes[k]
+                    ix1, iy1 = max(b[0], kb[0]), max(b[1], kb[1])
+                    ix2, iy2 = min(b[2], kb[2]), min(b[3], kb[3])
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    union = areas[idx] + areas[k] - inter
+                    if union > 0.0 and (inter / union) >= nms_iou:
+                        drop = True
+                        break
+                if not drop:
+                    kept.append(idx)
+            p_boxes_np = boxes[kept]
+            p_scores_np = scores[kept]
+        else:
+            p_boxes_np = np.zeros((0, 4), dtype=np.float32)
+            p_scores_np = np.zeros((0,), dtype=np.float32)
+
+        sub_probs = probs[0][:, obj_ids_t]
+        o_sc, o_rel = sub_probs.max(dim=-1)
+        o_keep = o_sc >= object_threshold
+        if bool(o_keep.any()):
+            osc = o_sc[o_keep]
+            obx = _cxcywh_to_xyxy_scaled(pred_boxes[0, o_keep], h, w)
+            ocls = obj_ids_t[o_rel[o_keep]]
+            oord = torch.argsort(osc, descending=True)
+            o_boxes_np = obx[oord].cpu().numpy().astype(np.float32)
+            o_scores_np = osc[oord].cpu().numpy().astype(np.float32)
+            o_cls_np = ocls[oord].cpu().numpy().astype(np.int64)
+            o_labels = [COCO_SURVEILLANCE_OBJECTS[int(c)][0] for c in o_cls_np]
+            o_groups = [COCO_SURVEILLANCE_OBJECTS[int(c)][1] for c in o_cls_np]
+        else:
+            o_boxes_np = np.zeros((0, 4), dtype=np.float32)
+            o_scores_np = np.zeros((0,), dtype=np.float32)
+            o_cls_np = np.zeros((0,), dtype=np.int64)
+            o_labels, o_groups = [], []
+
+        return {
+            "person_boxes": p_boxes_np,
+            "person_scores": p_scores_np,
+            "object_boxes": o_boxes_np,
+            "object_scores": o_scores_np,
+            "object_class_ids": o_cls_np,
+            "object_labels": o_labels,
+            "object_groups": o_groups,
+            "num_views": len(views),
+        }
 
     @torch.no_grad()
     def detect_persons_sahi_2x2(

@@ -1,15 +1,12 @@
-"""Download locked Direction A model checkpoints from Google Drive with SHA-256 verification.
-
-Usage:
-    python -m scripts.download_weights                 # download all 11 locked checkpoints (~531 MB)
-    python -m scripts.download_weights --preset live   # download all Live Demo checkpoints (~313 MB)
-    python -m scripts.download_weights --preset uca    # download only Official UCA weights (~74 MB)
-"""
+"""Download Live v2 from GitHub Releases or legacy checkpoints from Google Drive."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import shutil
+import tempfile
+import urllib.request
 from pathlib import Path
 
 DRIVE_FOLDER_URL = "https://drive.google.com/drive/folders/1F1C_---ODC6z5p2XAnBWNUg7EdZsgNeN?usp=sharing"
@@ -125,36 +122,77 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+RELEASE_URL = "https://github.com/cat1454/causal-edge-live-caption/releases/download/live-v2.0.0"
+LIVE_DIRS = {
+    "r1_v3_scene4d_dev_winner.pt": "pt_scene_memory_full",
+    "r2_late_gated_det.pt": "pt_n2",
+    "r3_causal_temporal_det.pt": "pt_n2",
+    "r4_v2_causal_trained.pt": "pt_r4_v2",
+    "A_gru_s42_lr0.5_f1_T2.pt": "pt_c1_refined/kaggle_out/out",
+    "c2_event_captioner.pt": "pt_stage3",
+}
+
+
+def checkpoints(preset: str):
+    seen = set()
+    if preset in ("live", "all"):
+        manifest = Path(__file__).with_name("SHA256SUMS.txt")
+        hashes = {name: digest for digest, name in
+                  (line.split() for line in manifest.read_text(encoding="ascii").splitlines())}
+        if hashes.keys() != LIVE_DIRS.keys():
+            raise ValueError("Live v2 checksum manifest does not match the checkpoint list")
+        for name, folder in LIVE_DIRS.items():
+            rel = f"output/{folder}/{name}"
+            seen.add(rel)
+            yield rel, hashes[name], f"{RELEASE_URL}/{name}", False
+    if preset == "live":
+        return
+    for w in WEIGHTS:
+        rel = str(w["rel_path"])
+        if rel not in seen and (preset in ("legacy", "all") or w["preset"] == preset.removeprefix("legacy-")):
+            yield rel, str(w["sha256"]), f"https://drive.google.com/uc?id={w['drive_id']}", True
+
+
+def install(dst: Path, expected: str, url: str, drive: bool, verify_only: bool) -> None:
+    if dst.is_file() and _sha256(dst) == expected:
+        print(f"[OK] {dst}")
+        return
+    if verify_only:
+        raise ValueError(f"Missing or incorrect SHA-256: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[DL] {url} -> {dst}", flush=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        partial = Path(tmp) / dst.name
+        if drive:
+            try:
+                import gdown
+            except ImportError as exc:
+                raise SystemExit("Install gdown for Google Drive presets: pip install gdown") from exc
+            if not gdown.download(url, str(partial), quiet=False):
+                raise OSError(f"Google Drive download failed: {url}")
+        else:
+            with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as out:
+                shutil.copyfileobj(response, out, length=1024 * 1024)
+        got = _sha256(partial)
+        if got != expected:
+            raise ValueError(f"SHA-256 mismatch for {dst}: expected {expected}, got {got}")
+        partial.replace(dst)
+        print(f"[OK] {got}  {dst.name}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--preset", choices=("all", "live", "uca", "bench"), default="all")
+    ap.add_argument("--preset", choices=("live", "legacy-live", "legacy", "uca", "bench", "all"), default="live")
+    ap.add_argument("--verify-only", action="store_true", help="Check local files without downloading")
+    ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
+                    help="Repository root containing output/")
     args = ap.parse_args()
-
     try:
-        import gdown
-    except ImportError as exc:
-        raise SystemExit("Please install gdown first: pip install gdown") from exc
-
-    root = Path(__file__).resolve().parents[1]
-    selected = [w for w in WEIGHTS if args.preset == "all" or w["preset"] == args.preset]
-    print(f"Google Drive Folder: {DRIVE_FOLDER_URL}")
-    print(f"Downloading {len(selected)} checkpoint(s) for preset='{args.preset}'...")
-
-    for item in selected:
-        dst = root / str(item["rel_path"])
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        expected = str(item["sha256"])
-        if dst.is_file() and _sha256(dst) == expected:
-            print(f"[SKIP] {item['rel_path']} already verified (SHA-256 OK)")
-            continue
-        url = f"https://drive.google.com/uc?id={item['drive_id']}"
-        print(f"[DL] {item['drive_name']} ({item['mb']} MB) -> {item['rel_path']}")
-        gdown.download(url, str(dst), quiet=False)
-        got = _sha256(dst)
-        if got != expected:
-            raise RuntimeError(f"SHA-256 mismatch for {dst}: expected {expected}, got {got}")
-        print(f"[OK] Verified SHA-256: {got[:16]}...")
-    print("All requested checkpoints downloaded and verified.")
+        for rel, digest, url, drive in checkpoints(args.preset):
+            install(args.root / rel, digest, url, drive, args.verify_only)
+    except (OSError, ValueError) as exc:
+        ap.exit(1, f"Error: {exc}\n")
+    print("All requested checkpoints verified.")
     return 0
 
 
