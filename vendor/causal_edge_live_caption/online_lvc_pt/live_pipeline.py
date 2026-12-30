@@ -51,6 +51,7 @@ from online_lvc_pt.infra.pose_vitpose import (
     camera_invariant_pose_features,
     preprocess_pose_crop_gpu,
 )
+from online_lvc_pt.infra.track_identity import TrackIdentityRegistry
 from online_lvc_pt.infra.tracker_causal import CausalByteTracker, zone_from_box
 from online_lvc_pt.meva_crops import (
     DEFAULT_PAD_RATIO,
@@ -91,6 +92,8 @@ from online_lvc_pt.scene_memory import (
 from online_lvc_pt.scene_summary import PersonTrack, summarize_scene
 
 CTX_PAD_RATIO = 1.5  # total square side = 2.5x max(bw, bh) for C1-Person-GPT2 v3 local context
+MAX_CONTIGUOUS_TICK_GAP_SEC = 2.0  # Recognition runs at ~1 Hz; gaps > 2.0 s start a new contiguous run
+MIN_R4_CHUNK_LEN = 2
 DEFAULT_R1_V2_CKPT = Path("output/pt_r1_v2_sahi_pose/r1_v2_dev_winner.pt")
 DEFAULT_R1_V3_SCENE4D_CKPT = Path("output/pt_scene_memory_full/r1_v3_scene4d_dev_winner.pt")
 DEFAULT_R1_BEST_CKPT = DEFAULT_R1_V3_SCENE4D_CKPT if DEFAULT_R1_V3_SCENE4D_CKPT.is_file() else DEFAULT_R1_V2_CKPT
@@ -223,6 +226,7 @@ class LiveStreamState:
     """In-memory per-camera causal streaming state (zero disk persistence, zero future lookahead)."""
 
     tracker: CausalByteTracker = field(default_factory=CausalByteTracker)
+    identities: TrackIdentityRegistry = field(default_factory=TrackIdentityRegistry)
     histories: dict[int, _TrackHistory] = field(default_factory=dict)
     timings: dict[str, list[float]] = field(
         default_factory=lambda: {
@@ -255,6 +259,40 @@ class LiveStreamState:
     c1_privacy_sanitized: int = 0
     place: str = ""  # name of the place this camera watches, set by the user
     object_seen: dict[str, list[tuple[float, int]]] = field(default_factory=dict)  # static label -> (second, count) at each rise
+
+
+def _current_run_start(timestamps: list[float], max_gap_sec: float = MAX_CONTIGUOUS_TICK_GAP_SEC) -> int:
+    """Return the first index of the latest contiguous run (adjacent gaps <= `max_gap_sec`)."""
+    for i in range(len(timestamps) - 1, 0, -1):
+        if timestamps[i] - timestamps[i - 1] > max_gap_sec:
+            return i
+    return 0
+
+
+def _contiguous_run_spans(
+    timestamps: list[float], max_gap_sec: float = MAX_CONTIGUOUS_TICK_GAP_SEC
+) -> list[tuple[int, int]]:
+    """Split `timestamps` into `[start, end)` contiguous runs where adjacent gaps <= `max_gap_sec`."""
+    n = len(timestamps)
+    if n == 0:
+        return []
+    starts = [0] + [i for i in range(1, n) if timestamps[i] - timestamps[i - 1] > max_gap_sec]
+    return list(zip(starts, starts[1:] + [n], strict=True))
+
+
+def _split_run_chunks(start: int, end: int, max_len: int) -> list[tuple[int, int]]:
+    """Split `[start, end)` into consecutive chunks of length <= `max_len`, never leaving a 1-tick tail."""
+    chunks: list[tuple[int, int]] = []
+    cur = start
+    while cur < end:
+        rem = end - cur
+        if rem <= max_len:
+            chunks.append((cur, end))
+            break
+        step = max_len - 1 if (rem - max_len) == 1 else max_len
+        chunks.append((cur, cur + step))
+        cur += step
+    return chunks
 
 
 def _left_pad_window(seq: list[np.ndarray], win_len: int = 8) -> np.ndarray:
@@ -568,6 +606,43 @@ class LivePerPersonPipeline:
         """Create a fresh per-camera causal streaming state."""
         return LiveStreamState()
 
+    def _encode_clip_crops(
+        self,
+        frame_gpu: torch.Tensor,
+        boxes: list[Any],
+        img_w: int,
+        img_h: int,
+        *,
+        include_ctx: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Encode tight (and optional 2.5x context) person crops with the frozen CLIP encoder."""
+        tight_batch = [
+            _preprocess_crop_gpu(
+                frame_gpu,
+                square_padded_box(box, img_w, img_h, pad_ratio=DEFAULT_PAD_RATIO),
+                self.mean_t,
+                self.std_t,
+            )
+            for box in boxes
+        ]
+        ctx_batch = (
+            [
+                _preprocess_crop_gpu(
+                    frame_gpu,
+                    square_padded_box(box, img_w, img_h, pad_ratio=CTX_PAD_RATIO),
+                    self.mean_t,
+                    self.std_t,
+                )
+                for box in boxes
+            ]
+            if include_ctx
+            else []
+        )
+        all_pix = torch.cat(tight_batch + ctx_batch, dim=0).to(dtype=self.dtype)
+        cls_all = self.clip_enc.encode(all_pix)["cls"].float().cpu().numpy()
+        k = len(boxes)
+        return cls_all[:k], (cls_all[k:] if include_ctx else None)
+
     @torch.no_grad()
     def _infer_r1_r2_r3_batch(
         self, hists: list[_TrackHistory], img_w: int, img_h: int
@@ -585,7 +660,8 @@ class LivePerPersonPipeline:
         v_np = np.zeros((k, 8), dtype=np.float32)
         last_idx = np.zeros((k,), dtype=np.int64)
         for i, hist in enumerate(hists):
-            win = min(8, len(hist.clip_cls))
+            run_start = _current_run_start(hist.timestamps) if len(hist.timestamps) == len(hist.clip_cls) else 0
+            win = min(8, len(hist.clip_cls) - run_start)
             c_np[i, :win] = np.stack(hist.clip_cls[-win:], axis=0)
             t_np[i, :win] = trajectory_features(hist.boxes[-win:], img_w, img_h)
             if self.r1_pose_dim > 0 and hist.pose_raw:
@@ -681,11 +757,15 @@ class LivePerPersonPipeline:
         coco_np = np.zeros((k, self.c1_coco_dim), dtype=np.float32)
 
         for i, hist in enumerate(hists):
-            tight_np[i] = _left_pad_window(hist.clip_cls, 8)
-            ctx_np[i] = _left_pad_window(hist.ctx_cls if hist.ctx_cls else hist.clip_cls, 8)
-            traj_np[i] = trajectory_features(_left_pad_boxes(hist.boxes, 8), img_w, img_h)
+            run_start = _current_run_start(hist.timestamps) if len(hist.timestamps) == len(hist.clip_cls) else 0
+            tight_run = hist.clip_cls[run_start:]
+            ctx_run = hist.ctx_cls[run_start:] if len(hist.ctx_cls) == len(hist.clip_cls) else (hist.ctx_cls or tight_run)
+            tight_np[i] = _left_pad_window(tight_run, 8)
+            ctx_np[i] = _left_pad_window(ctx_run, 8)
+            traj_np[i] = trajectory_features(_left_pad_boxes(hist.boxes[run_start:], 8), img_w, img_h)
             if self.c1_pose_dim > 0 and hist.pose_raw:
-                pose_raw_np[i] = _left_pad_window(hist.pose_raw, 8)
+                pose_run = hist.pose_raw[run_start:] if len(hist.pose_raw) == len(hist.clip_cls) else hist.pose_raw
+                pose_raw_np[i] = _left_pad_window(pose_run, 8)
             coco_np[i] = encode_coco_nearby_multihot(list(hist.coco_nearby_counts.keys()))
 
         st = self.c1_person_stats
@@ -774,8 +854,22 @@ class LivePerPersonPipeline:
         for ol in det_out["object_labels"]:
             state.coco_obj_counts[ol] += 1
 
+        frame_gpu_cache: list[torch.Tensor] = []
+
+        def _get_frame_gpu() -> torch.Tensor:
+            if not frame_gpu_cache:
+                frame_gpu_cache.append(
+                    torch.from_numpy(rgb).to(self.device).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+                )
+            return frame_gpu_cache[0]
+
+        def _embed_tight(boxes: list[np.ndarray]) -> np.ndarray:
+            tight_embs, _ = self._encode_clip_crops(_get_frame_gpu(), boxes, img_w, img_h, include_ctx=False)
+            return tight_embs
+
         t1 = time.perf_counter()
         active = state.tracker.update(det_out["person_boxes"], det_out["person_scores"], ts_sec)
+        active = state.identities.assign(active, ts_sec, img_w, img_h, embed_fn=_embed_tight)
         tracker_ms = (time.perf_counter() - t1) * 1000.0
         state.timings["tracker_ms"].append(tracker_ms)
 
@@ -821,22 +915,15 @@ class LivePerPersonPipeline:
             chosen = sorted(active, key=lambda r: -r["score"])[: self.max_active_tracks]
             _sync_cuda(self.device)
             tc0 = time.perf_counter()
-            frame_gpu = torch.from_numpy(rgb).to(self.device).permute(2, 0, 1).unsqueeze(0).float() / 255.0
-            tight_batch = []
-            ctx_batch = []
-            need_ctx = self.c1_needs_ctx
-            for tr in chosen:
-                sq = square_padded_box(tr["box_xyxy"], img_w, img_h, pad_ratio=DEFAULT_PAD_RATIO)
-                tight_batch.append(_preprocess_crop_gpu(frame_gpu, sq, self.mean_t, self.std_t))
-                if need_ctx:
-                    csq = square_padded_box(tr["box_xyxy"], img_w, img_h, pad_ratio=CTX_PAD_RATIO)
-                    ctx_batch.append(_preprocess_crop_gpu(frame_gpu, csq, self.mean_t, self.std_t))
-            all_pix = torch.cat(tight_batch + ctx_batch, dim=0).to(dtype=self.dtype)
-            clip_out = self.clip_enc.encode(all_pix)
-            cls_all = clip_out["cls"].float().cpu().numpy()
+            frame_gpu = _get_frame_gpu()
             k_ch = len(chosen)
-            tight_np = cls_all[:k_ch]
-            ctx_np = cls_all[k_ch:] if need_ctx else None
+            tight_np, ctx_np = self._encode_clip_crops(
+                frame_gpu,
+                [tr["box_xyxy"] for tr in chosen],
+                img_w,
+                img_h,
+                include_ctx=self.c1_needs_ctx,
+            )
             _sync_cuda(self.device)
             clip_crop_ms = (time.perf_counter() - tc0) * 1000.0
             state.timings["clip_crop_ms"].append(clip_crop_ms)
@@ -917,6 +1004,7 @@ class LivePerPersonPipeline:
                 h.r1_probs.append(r1_b[bi])
                 h.r2_probs.append(r2_b[bi])
                 h.r3_probs.append(r3_b[bi])
+                state.identities.observe_embedding(h.track_id, tight_np[bi])
             _sync_cuda(self.device)
             r123_ms = (time.perf_counter() - tr0) * 1000.0
             state.timings["r123_ms"].append(r123_ms)
@@ -1015,6 +1103,8 @@ class LivePerPersonPipeline:
             persons_snapshot.append({
                 "person_id": tid,
                 "track_id": tid,
+                "first_seen_sec": float(tr["first_seen_sec"]),
+                "reacquired": bool(tr["reacquired"]),
                 "box_xyxy": [round(v, 1) for v in bx],
                 "box": box_norm,
                 "score": round(float(tr["score"]), 3),
@@ -1041,6 +1131,7 @@ class LivePerPersonPipeline:
             "recognized": bool(run_recognition and active),
             "persons": persons_snapshot,
             "n_persons": len(persons_snapshot),
+            "roster": state.identities.roster(float(ts_sec)),
             "coco_objects": list(det_out["object_labels"]),
             "timings_ms": {
                 "det_ms": round(det_ms, 2),
@@ -1055,13 +1146,13 @@ class LivePerPersonPipeline:
     @torch.no_grad()
     def _finalize_track_rows(self, hist: _TrackHistory) -> list[EventTableRow]:
         """Run R4 over a track's causal tick sequence and emit evidence-backed Event Table rows."""
-        # Recognition runs at ~1 Hz. Allow one missed tick, never pool across longer gaps.
-        starts = [0] + [i for i in range(1, len(hist.timestamps))
-                        if hist.timestamps[i] - hist.timestamps[i - 1] > 2.0]
-        rows = []
-        for start, end in zip(starts, starts[1:] + [len(hist.timestamps)]):
-            if end - start >= 2:
-                rows.extend(self._recognition_segment(hist, slice(start, end)))
+        max_len = int(self.r4_cfg.max_seq_len)
+        rows: list[EventTableRow] = []
+        for start, end in _contiguous_run_spans(hist.timestamps, MAX_CONTIGUOUS_TICK_GAP_SEC):
+            if end - start < MIN_R4_CHUNK_LEN:
+                continue
+            for c_start, c_end in _split_run_chunks(start, end, max_len):
+                rows.extend(self._recognition_segment(hist, slice(c_start, c_end)))
         return rows
 
     def _recognition_segment(self, hist: _TrackHistory, segment: slice) -> list[EventTableRow]:
