@@ -32,6 +32,10 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --workers 1
 
 The `causal_edge_live` option integrates [causal-edge-live-caption Live v2.0.0](https://github.com/cat1454/causal-edge-live-caption/releases/tag/live-v2.0.0) into the existing frame WebSocket. It detects people on incoming frames, produces per-person captions and 15-second scene summaries, and generates final action events when the session ends. Bounding boxes cover all detected people; `CAUSAL_EDGE_MAX_TRACKS` limits only deeper per-person analysis. Setup and the earlier adapter's Mac M4 measurements are in [CAUSAL_EDGE_INTEGRATION.md](CAUSAL_EDGE_INTEGRATION.md).
 
+### Parallel review lane (live)
+
+For non-exclusive live `causal_edge_live` sessions, a background review lane re-analyses completed windows on a single shared worker thread while keeping live frame processing strictly causal and non-blocking. Configure window length with `CAUSAL_EDGE_REVIEW_WINDOW_SECONDS` (default `60`; allowed: `0` to disable, or `15`..`120` in 15-second steps) and lookahead with `CAUSAL_EDGE_REVIEW_LOOKAHEAD_SECONDS` (default `10`; range `0`..`30`). Reviewed `action_event` and 15-second `scene_caption` (`source: "window_review_v1"`) events are drained onto subsequent live frames or flushed on session finalize; exclusive video-file sessions keep the original `flush_stream` flow.
+
 ## Mock mode
 
 Requirements: Python 3.11+. From this directory:

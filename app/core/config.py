@@ -1,7 +1,13 @@
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+CAUSAL_EDGE_REVIEW_WINDOW_CHOICES: tuple[int, ...] = (0, 15, 30, 45, 60, 75, 90, 105, 120)
+DEFAULT_CAUSAL_EDGE_REVIEW_WINDOW_SECONDS = 60
+DEFAULT_CAUSAL_EDGE_REVIEW_LOOKAHEAD_SECONDS = 10
+MIN_CAUSAL_EDGE_REVIEW_LOOKAHEAD_SECONDS = 0
+MAX_CAUSAL_EDGE_REVIEW_LOOKAHEAD_SECONDS = 30
 
 
 class Settings(BaseSettings):
@@ -22,6 +28,16 @@ class Settings(BaseSettings):
     causal_edge_device: str = Field(default="auto", alias="CAUSAL_EDGE_DEVICE")
     causal_edge_max_tracks: int = Field(default=4, ge=1, le=8, alias="CAUSAL_EDGE_MAX_TRACKS")
     causal_edge_use_sahi: bool = Field(default=False, alias="CAUSAL_EDGE_USE_SAHI")
+    causal_edge_review_window_seconds: int = Field(
+        default=DEFAULT_CAUSAL_EDGE_REVIEW_WINDOW_SECONDS,
+        alias="CAUSAL_EDGE_REVIEW_WINDOW_SECONDS",
+    )
+    causal_edge_review_lookahead_seconds: int = Field(
+        default=DEFAULT_CAUSAL_EDGE_REVIEW_LOOKAHEAD_SECONDS,
+        ge=MIN_CAUSAL_EDGE_REVIEW_LOOKAHEAD_SECONDS,
+        le=MAX_CAUSAL_EDGE_REVIEW_LOOKAHEAD_SECONDS,
+        alias="CAUSAL_EDGE_REVIEW_LOOKAHEAD_SECONDS",
+    )
     scratch110k_window_ms: int = Field(default=4000, ge=1000, le=30000, alias="SCRATCH110K_WINDOW_MS")
     scratch110k_interval_ms: int = Field(
         default=4000, ge=250, le=30000, alias="SCRATCH110K_INTERVAL_MS"
@@ -37,6 +53,14 @@ class Settings(BaseSettings):
     mock_latency_ms: int = Field(default=0, ge=0, alias="MOCK_LATENCY_MS")
     mock_fail_after_frames: int | None = Field(default=None, ge=1, alias="MOCK_FAIL_AFTER_FRAMES")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+
+    @field_validator("causal_edge_review_window_seconds")
+    @classmethod
+    def validate_review_window_seconds(cls, value: int) -> int:
+        if value not in CAUSAL_EDGE_REVIEW_WINDOW_CHOICES:
+            allowed = ", ".join(str(choice) for choice in CAUSAL_EDGE_REVIEW_WINDOW_CHOICES)
+            raise ValueError(f"CAUSAL_EDGE_REVIEW_WINDOW_SECONDS must be one of: {allowed}")
+        return value
 
 
 @lru_cache

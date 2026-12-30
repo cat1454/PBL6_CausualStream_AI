@@ -6,7 +6,11 @@ from app.core.config import Settings
 from app.core.errors import ServiceError
 from app.decision.policy import DecisionPolicy
 from app.inference.catalog import model_catalog
-from app.inference.providers import InferenceProvider, MockInferenceProvider
+from app.inference.providers import (
+    CausalEdgeInferenceProvider,
+    InferenceProvider,
+    MockInferenceProvider,
+)
 from app.inference.scenarios import SCENARIOS
 from app.preprocessing.validation import validate_image_bytes
 from app.schemas.contracts import (
@@ -75,7 +79,12 @@ class InferenceSessionManager:
             elif mode == SessionMode.LIVE and self.model_id is not None and model_id is None:
                 model_id = self.model_id
             selected_provider = self.demo_provider if mode == SessionMode.DEMO else self.provider
-            selected_provider.initialize_session(session_id, mode, scenario_id)
+            if isinstance(selected_provider, CausalEdgeInferenceProvider):
+                selected_provider.initialize_session(
+                    session_id, mode, scenario_id, review=not exclusive
+                )
+            else:
+                selected_provider.initialize_session(session_id, mode, scenario_id)
             state = InferenceSessionState(
                 session_id=session_id,
                 mode=mode,
@@ -99,7 +108,6 @@ class InferenceSessionManager:
         from app.inference.providers import (
             RealInferenceProvider,
             Scratch110kInferenceProvider,
-            CausalEdgeInferenceProvider,
         )
 
         specs = model_catalog(self.settings)

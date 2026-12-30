@@ -115,8 +115,11 @@ def test_personstream_geometry_rejects_small_and_nested_targets():
 
 def test_person_observation_contract_rejects_invalid_boxes_and_counts():
     person = DetectedPerson(track_id="P0", generation=0, bbox=(0.1, 0.2, 0.8, 0.9), bbox_timestamp_ms=500)
+    assert person.first_seen_ms is None
+    assert person.reacquired is False
     observation = ObservationMessage(stream_id="s", frame_index=1, timestamp_ms=500, persons=[person], number_of_persons_detected=1)
     assert observation.persons[0].bbox == (0.1, 0.2, 0.8, 0.9)
+    assert observation.roster == []
     with pytest.raises(ValueError):
         DetectedPerson(track_id="P0", generation=0, bbox=(0.8, 0.2, 0.1, 0.9), bbox_timestamp_ms=500)
     with pytest.raises(ValueError):

@@ -21,6 +21,10 @@ class FlushMessage(BaseModel):
 stream_input_adapter = TypeAdapter(FrameMessage | FlushMessage)
 
 
+MAX_ROSTER_ENTRIES = 50
+RosterStatus = Literal["visible", "occluded", "left"]
+
+
 class DetectedPerson(BaseModel):
     track_id: str
     generation: int = Field(ge=0)
@@ -32,12 +36,27 @@ class DetectedPerson(BaseModel):
     carry: list[str] = Field(default_factory=list)
     caption: str | None = None
     clarity: str | None = None
+    first_seen_ms: int | None = Field(default=None, ge=0)
+    reacquired: bool = False
 
     @model_validator(mode="after")
     def validate_bbox(self) -> "DetectedPerson":
         x1, y1, x2, y2 = self.bbox
         if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
             raise ValueError("bbox must be normalized xyxy coordinates")
+        return self
+
+
+class RosterEntry(BaseModel):
+    track_id: str = Field(min_length=1)
+    status: RosterStatus
+    first_seen_ms: int = Field(ge=0)
+    last_seen_ms: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def validate_times(self) -> "RosterEntry":
+        if self.first_seen_ms > self.last_seen_ms:
+            raise ValueError("first_seen_ms must be less than or equal to last_seen_ms")
         return self
 
 
@@ -48,6 +67,7 @@ class ObservationMessage(BaseModel):
     timestamp_ms: int = Field(ge=0)
     persons: list[DetectedPerson]
     number_of_persons_detected: int = Field(ge=0)
+    roster: list[RosterEntry] = Field(default_factory=list, max_length=MAX_ROSTER_ENTRIES)
     caption: "CaptionMessage | None" = None
 
     @model_validator(mode="after")

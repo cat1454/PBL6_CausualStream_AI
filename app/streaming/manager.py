@@ -26,6 +26,7 @@ from app.schemas.streaming import (
     FrameMessage,
     NoEventMessage,
     ObservationMessage,
+    RosterEntry,
     SegmentBatchMessage,
     StreamConfig,
 )
@@ -189,6 +190,10 @@ class StreamingManager:
                     timestamp_ms=message.timestamp_ms,
                     persons=[DetectedPerson.model_validate(person) for person in result["persons"]],
                     number_of_persons_detected=len(result["persons"]),
+                    roster=[
+                        RosterEntry.model_validate(entry)
+                        for entry in (result.get("roster") or ())
+                    ],
                 )
                 if on_observation is not None:
                     await on_observation(observation)
@@ -296,14 +301,32 @@ class StreamingManager:
             return [self._edge_event(stream_id, state.last_frame_index,
                                      state.last_timestamp_ms, item) for item in results]
     @staticmethod
-    def _edge_event(stream_id: str, frame_index: int, timestamp_ms: int,
-                    item: dict) -> AnalysisEventMessage:
-        key = f"causalstream:edge:{stream_id}:{item['kind']}:{item.get('track_id', '')}:{item['start_ms']}:{item['end_ms']}:{item['caption']}"
+    def _edge_event(
+        stream_id: str,
+        frame_index: int,
+        timestamp_ms: int,
+        item: dict,
+    ) -> AnalysisEventMessage:
+        caption = item.get("caption")
+        payload = item["payload"]
+        source = payload.get("source", "")
+        status = payload.get("status", "")
+        caption_key = "" if caption is None else caption
+        key = (
+            f"causalstream:edge:{stream_id}:{item['kind']}:{item.get('track_id', '')}:"
+            f"{source}:{status}:{item['start_ms']}:{item['end_ms']}:{caption_key}"
+        )
         return AnalysisEventMessage(
-            stream_id=stream_id, frame_index=frame_index, timestamp_ms=timestamp_ms,
-            event_id=str(uuid5(NAMESPACE_URL, key)), event_type=item["kind"],
-            model_id="causal_edge_live", start_ms=item["start_ms"],
-            end_ms=item["end_ms"], caption=item["caption"], payload=item["payload"],
+            stream_id=stream_id,
+            frame_index=frame_index,
+            timestamp_ms=timestamp_ms,
+            event_id=str(uuid5(NAMESPACE_URL, key)),
+            event_type=item["kind"],
+            model_id="causal_edge_live",
+            start_ms=item["start_ms"],
+            end_ms=item["end_ms"],
+            caption=caption,
+            payload=payload,
         )
 
     @staticmethod

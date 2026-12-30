@@ -218,15 +218,26 @@ class CausalEdgeInferenceProvider(RealInferenceProvider):
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA is unavailable on this host")
         runtime = CausalEdgeLiveRuntime(
-            device, self.settings.causal_edge_max_tracks, self.settings.causal_edge_use_sahi
+            device,
+            self.settings.causal_edge_max_tracks,
+            self.settings.causal_edge_use_sahi,
+            review_window_sec=self.settings.causal_edge_review_window_seconds,
+            review_lookahead_sec=self.settings.causal_edge_review_lookahead_seconds,
         )
         runtime.load()
         self.runtime = runtime
         self.ready = True
 
-    def initialize_session(self, session_id: str, mode: SessionMode, scenario_id: str | None) -> None:
+    def initialize_session(
+        self,
+        session_id: str,
+        mode: SessionMode,
+        scenario_id: str | None,
+        *,
+        review: bool = True,
+    ) -> None:
         super().initialize_session(session_id, mode, scenario_id)
-        self.runtime.initialize_session(session_id)
+        self.runtime.initialize_session(session_id, review=review)
 
     def release_session(self, session_id: str) -> None:
         if self.runtime is not None:
